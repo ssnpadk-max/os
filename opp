@@ -1,0 +1,36 @@
+const { Client, GatewayIntentBits } = require('discord.js');
+const client = new Client({ 
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMembers] 
+});
+
+const TOKEN = process.env.TOKEN;
+const MY_ID = process.env.MY_ID;
+
+client.on('ready', () => { console.log('البوت شغال!'); });
+
+client.on('messageCreate', async message => {
+    if (message.guild) return; // يشتغل في الخاص فقط
+    if (message.author.id !== MY_ID) return;
+
+    if (message.content.startsWith('!kickall')) {
+        const args = message.content.split(' ');
+        const serverId = args[1];
+        if (!serverId) return message.reply('اكتب آيدي السيرفر');
+        
+        const guild = client.guilds.cache.get(serverId);
+        if (!guild) return message.reply('البوت مو موجود في هالسيرفر');
+
+        await message.reply('جاري الطرد...');
+        const members = await guild.members.fetch();
+        let count = 0;
+        for (const [id, member] of members) {
+            if (member.id !== client.user.id && member.id !== guild.ownerId) {
+                try { await member.kick(); count++; } catch (e) {}
+            }
+        }
+        message.reply(`تم طرد ${count} عضو.`);
+    }
+});
+
+client.login(TOKENMTUyNjE3MDE2NDE5Mjg3NDYwOA.GMI8Nl.beVAXiv249YtVOtWV3ZxKf_sXCDYK0ld4Fdexs);
+

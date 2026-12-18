@@ -1,36 +1,1508 @@
-const { Client, GatewayIntentBits } = require('discord.js');
-const client = new Client({ 
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMembers] 
-});
+do
+    local oldState = getgenv and getgenv().__HH_STATE
+    if oldState then
+        pcall(function()
+            for _, c in ipairs(oldState.connections or {}) do
+                pcall(function() c:Disconnect() end)
+            end
+            for _, t in ipairs(oldState.threads or {}) do
+                pcall(task.cancel, t)
+            end
+            for _, g in ipairs(oldState.screenGuis or {}) do
+                pcall(function() g:Destroy() end)
+            end
+        end)
+        if getgenv then getgenv().__HH_STATE = nil end
+        task.wait(0.3)
+    end
+end
 
-const TOKEN = process.env.TOKEN;
-const MY_ID = process.env.MY_ID;
+getgenv().__HH_STATE = {
+    connections = {},
+    threads = {},
+    screenGuis = {},
+    startedAt = tick(),
+}
 
-client.on('ready', () => { console.log('البوت شغال!'); });
+local ConnectionRegistry = {}
+local F = {}
+local CFG = {}
+local DISCORD_INVITE = "https://discord.gg/WAkPZbRHa"
+local HUB_NAME = "dark-hub"
 
-client.on('messageCreate', async message => {
-    if (message.guild) return; // يشتغل في الخاص فقط
-    if (message.author.id !== MY_ID) return;
+function F.trackConn(key, conn)
+    if not conn then return conn end
+    if key then
+        if ConnectionRegistry[key] then
+            pcall(function() ConnectionRegistry[key]:Disconnect() end)
+        end
+        ConnectionRegistry[key] = conn
+    end
+    local list = getgenv().__HH_STATE.connections
+    local n = #list
+    if n > 80 then
+        local alive = {}
+        for i = 1, n do
+            local c = list[i]
+            if c then
+                local ok, connected = pcall(function() return c.Connected end)
+                if ok and connected then
+                    alive[#alive + 1] = c
+                end
+            end
+        end
+        getgenv().__HH_STATE.connections = alive
+        list = alive
+    end
+    table.insert(list, conn)
+    return conn
+end
 
-    if (message.content.startsWith('!kickall')) {
-        const args = message.content.split(' ');
-        const serverId = args[1];
-        if (!serverId) return message.reply('اكتب آيدي السيرفر');
-        
-        const guild = client.guilds.cache.get(serverId);
-        if (!guild) return message.reply('البوت مو موجود في هالسيرفر');
+function F.dropConn(key)
+    if ConnectionRegistry[key] then
+        pcall(function() ConnectionRegistry[key]:Disconnect() end)
+        ConnectionRegistry[key] = nil
+    end
+end
 
-        await message.reply('جاري الطرد...');
-        const members = await guild.members.fetch();
-        let count = 0;
-        for (const [id, member] of members) {
-            if (member.id !== client.user.id && member.id !== guild.ownerId) {
-                try { await member.kick(); count++; } catch (e) {}
-            }
-        }
-        message.reply(`تم طرد ${count} عضو.`);
-    }
-});
+function F.trackThread(t)
+    if t then
+        local list = getgenv().__HH_STATE.threads
+        if #list > 40 then
+            local alive = {}
+            for i = 1, #list do
+                local th = list[i]
+                if th then
+                    local ok, status = pcall(function() return coroutine.status(th) end)
+                    if ok and status ~= "dead" then
+                        alive[#alive + 1] = th
+                    end
+                end
+            end
+            getgenv().__HH_STATE.threads = alive
+            list = alive
+        end
+        table.insert(list, t)
+    end
+    return t
+end
 
-client.login(TOKENMTUyNjE3MDE2NDE5Mjg3NDYwOA.GMI8Nl.beVAXiv249YtVOtWV3ZxKf_sXCDYK0ld4Fdexs);
+function F.trackGui(g)
+    if g then
+        table.insert(getgenv().__HH_STATE.screenGuis, g)
+    end
+    return g
+end
 
+local success, API = pcall(function()
+    return loadstring(game:HttpGet("https://raw.githubusercontent.com/overthcode2011-stack/HHB/refs/heads/main/API"))()
+end)
+if not success or not API then
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title = "dark-hub",
+            Text = "API failed.",
+        })
+    end)
+    return
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+
+local isMobile = UserInputService.TouchEnabled
+    and (not UserInputService.KeyboardEnabled or UserInputService.PreferredInput == Enum.PreferredInput.Touch)
+API.Config.SupportedGames = {142823291}
+if API.Config.KeySystem then
+    API.Config.KeySystem.Enabled = false
+end
+local HAS = {
+    RegisterControl   = type(API.RegisterControl) == "function",
+    SyncUIControls    = type(API.SyncUIControls) == "function",
+    Notify            = type(API.Notify) == "function",
+    SetTheme          = type(API.SetTheme) == "function",
+    GetTheme          = type(API.GetTheme) == "function",
+    CreateImageCard   = type(API.CreateImageCard) == "function",
+}
+
+local LocalControlRegistry = {}
+
+function F.registerControl(tbl, key, ctrl)
+    if not tbl or not key or not ctrl then return end
+    LocalControlRegistry[tbl] = LocalControlRegistry[tbl] or {}
+    LocalControlRegistry[tbl][key] = ctrl
+    if HAS.RegisterControl then
+        pcall(API.RegisterControl, API, tbl, key, ctrl)
+    end
+end
+
+function F.syncUIControls()
+    if HAS.SyncUIControls then
+        pcall(API.SyncUIControls, API)
+        return
+    end
+    for tbl, keys in pairs(LocalControlRegistry) do
+        for key, ctrl in pairs(keys) do
+            local val = tbl[key]
+            if val ~= nil then
+                if ctrl.SetState then
+                    pcall(function() ctrl:SetState(val, true) end)
+                elseif ctrl.SetValue then
+                    pcall(function() ctrl:SetValue(val) end)
+                end
+            end
+        end
+    end
+end
+
+function F.notify(msg, dur)
+    if HAS.Notify then
+        API:Notify(msg, dur)
+    end
+end
+
+function F.copyDiscordInvite()
+    local copied = false
+    if type(setclipboard) == "function" then
+        copied = pcall(setclipboard, DISCORD_INVITE)
+    elseif type(toclipboard) == "function" then
+        copied = pcall(toclipboard, DISCORD_INVITE)
+    end
+    if copied then
+        F.notify("Discord link copied: " .. DISCORD_INVITE, 3)
+    else
+        F.notify("Discord: " .. DISCORD_INVITE, 4)
+    end
+end
+
+function F.getCurrentTheme()
+    if HAS.GetTheme then
+        local ok, t = pcall(function() return API:GetTheme() end)
+        if ok and t then return t end
+    end
+    return "Blue"
+end
+
+function F.setTheme(name)
+    if not HAS.SetTheme then return end
+    pcall(function() API:SetTheme(name) end)
+end
+
+local ICONS = {
+    Home = "130068439240504",
+    Aim  = "11738355467",
+    Vis  = "101768148216668",
+    Plr  = "16485180075",
+    Mov  = "14295443663",
+    Misc = "94807694239923",
+    Avt  = "74802152884044",
+    Farm = "74133076168703",
+}
+
+local EMOTES = {
+    { name = "Take the L",       id = "74430100028293" },
+    { name = "Fly",              id = "77529400769588" },
+    { name = "Zombie Walk",      id = "81931167118728" },
+    { name = "Jamal Brasil",     id = "83796130837213" },
+    { name = "Headless Korblox", id = "84323682148776" },
+    { name = "Insane Bug",       id = "86036950557685" },
+    { name = "Kick",             id = "92249489340640" },
+    { name = "Mini Box",         id = "113994067684875" },
+    { name = "Gamgam Style",     id = "129764254213842" },
+}
+
+local MUSIC_TRACKS = {
+    { name = "Companion",         id = "98012717802240" },
+    { name = "Her Boyfriend",     id = "105828916140935" },
+    { name = "I Stalk Ur Socials", id = "96622114113241" },
+    { name = "EYUHH!",            id = "16190782181" },
+    { name = "Low Cortisol",      id = "110919391228823" },
+}
+
+local CUSTOM_ANIMS = {
+    idle  = { id = "rbxassetid://130192584268621", priority = Enum.AnimationPriority.Action  },
+    walk  = { id = "rbxassetid://81802706102899",  priority = Enum.AnimationPriority.Action2 },
+    run   = { id = "rbxassetid://79725699626716",  priority = Enum.AnimationPriority.Action3 },
+    fall  = { id = "rbxassetid://10921159222",     priority = Enum.AnimationPriority.Action3 },
+    climb = { id = "rbxassetid://132811676666245", priority = Enum.AnimationPriority.Action4 },
+    jump  = { id = "rbxassetid://10921160088",     priority = Enum.AnimationPriority.Action4 },
+}
+
+local MINI_BOX_ANIM_ID = "rbxassetid://89158965064756"
+
+local AimbotSettings = {
+    MM2LockOn = false, MM2Smooth = 8, MM2Range = 500, MM2Target = "Head",
+    TriggerBot = false, TriggerRange = 150, AutoFire = false, WallCheck = true,
+    FOVCircle = false, FOVRadius = 120, WallBullets = false,
+    KillAura = false, KillAuraRange = 22,
+}
+local VisualSettings = {
+    MM2ESP = false, OGESP = false, NameTags = false,
+    GunESP = false, Beam = false, SelfESP = false,
+}
+local MiscSettings = {
+    InfJump = false, AntiAFK = false, AutoTpGun = false,
+    SilentAim = false, MusicCompanion = false, AntiVoid = false,
+    KnifeDodge = true,
+    SelectedMusic = "Companion",
+}
+local MovementSettings = {
+    Noclip = false, God = false, Fly = false, WalkSpeed = 16, JumpPower = 50,
+    FlySpeed = 25, AntiFling = false, Fling = false, TPAll = false,
+    FlingTarget = false, FlingDuration = 3, FlingDistance = 500,
+}
+local AvatarSettings = { Korblox = false, AnimPack = false }
+local FarmSettings = { AutoFarm = false, CoinCooldown = 1.5, UltraOpt = true, FarmSpeed = 18, NearBoost = 1.2 }
+
+local BEAM = {
+    CLEAR = Color3.fromRGB(0, 255, 100),
+    WALL  = Color3.fromRGB(255, 50, 50),
+    INNO  = Color3.fromRGB(255, 130, 0),
+}
+
+local AntiVoidSettings = { Threshold = -30, SafeY = 10 }
+
+CFG.WALL_GRACE_TIME = 0.2
+local TargetVisibility = {}
+local MurdererCache = { plr = nil, time = 0 }
+local VisCache = {}
+CFG.VIS_TTL = 0.05
+CFG.MURDERER_TTL = 0.4
+CFG.FARM_GOAL = 50
+CFG.FARM_TOUCH_RADIUS = 22
+CFG.FARM_ARRIVE_DIST = 5
+CFG.FARM_DANGER_DIST = 20
+CFG.FARM_GROUND_OFFSET = -1.2
+CFG.FARM_TOUCH_COOLDOWN = 0.3
+CFG.FARM_FALLBACK_TIMEOUT = 20
+CFG.FARM_FALLBACK_COOLDOWN = 8
+CFG.FARM_STUCK_TIME = 3.2
+CFG.FARM_STUCK_DIST = 2.2
+CFG.FARM_NEAR_RADIUS = 14
+CFG.FARM_COLLECT_SPEED_RESET_TIME = 0.45
+CFG.FARM_FLY_SPEED = 18
+CFG.FARM_NEAR_BOOST = 1.2
+CFG.FARM_BLACKLIST_TIME = 5
+CFG.FARM_TARGET_TIMEOUT = 9
+CFG.FARM_UNSTICK_MAX = 1
+CFG.AUTO_KILL_COOLDOWN = 2
+CFG.ANTI_FOCUS_RADIUS = 45
+CFG.ANTI_FOCUS_DURATION = 5
+CFG.KNIFE_DODGE_MIN_DIST = 12
+CFG.KNIFE_DODGE_OFFSET = 20
+CFG.KNIFE_DODGE_COOLDOWN = 0.4
+CFG.YARHM_SHOOT_OFFSET = 2.8
+
+CFG.SAFE_ZONE_CF = CFrame.new(
+    70.8001633, 586.636047, 6841.95312,
+    -0.999991059, 0.000338302139, -0.00421423512,
+    1.66770542e-10, 0.996793389, 0.0800185874,
+    0.00422779191, 0.0800178722, -0.996784449
+)
+
+function F.getFarmSpeed()
+    local s = FarmSettings.FarmSpeed
+    if type(s) == "number" and s >= 5 then
+        return math.clamp(s, 5, 60)
+    end
+    return CFG.FARM_FLY_SPEED
+end
+
+function F.getNearBoost()
+    local b = FarmSettings.NearBoost
+    if type(b) == "number" and b >= 1 then
+        return math.clamp(b, 1, 2)
+    end
+    return CFG.FARM_NEAR_BOOST
+end
+
+local S = {
+    noclipConn = nil, godConn = nil, antiAFKConn = nil,
+    flyConn = nil, flyBV = nil, flyBG = nil,
+    mm2Conn = nil, triggerBotConn = nil, autoFireConn = nil,
+    autoKillConn = nil, antiVoidConn = nil, lastSafeCFrame = nil,
+    autoTpGunThread = nil, flingTask = nil, tpAllTask = nil,
+    nameTagUpdater = nil, mm2PeriodicThread = nil, gunESPThread = nil,
+    fovConn = nil, fovGui = nil, fovFrame = nil,
+    flingTargetThread = nil, flingTargetRunning = false,
+    flingOriginalCFrame = nil, flingOriginalPosition = nil,
+    flingWasFlingOn = false,
+    antiFlingConnections = {}, antiFlingActive = false,
+    flingRunning = false, tpAllRunning = false, killAllRunning = false,
+    musicSound = nil,
+    currentEmoteTrack = nil,
+    miniBoxTrack = nil,
+    animPriorityConn = nil,
+    korbloxPart = nil,
+    mobileFlyVec = Vector3.zero, mobileFlyDragging = false,
+    beamData = { segments = {}, updateConn = nil, lastTick = 0 },
+    coinCollecting = false, coinConnection = nil, coinGyro = nil,
+    roundActive = false, bagProgress = {}, totalCoins = 0,
+    coinStatusSetter = nil, coinCountSetter = nil,
+    roleCache = {},
+    heroWatcher = { active = false, thread = nil, originalSheriffName = nil },
+    gunESP = { active = false, highlights = {}, billboards = {}, trackedGun = nil },
+    hitboxExpander = { active = false, savedSizes = {}, size = Vector3.new(40, 40, 40) },
+    fadeConn = nil, tpEvent = nil,
+    silentAimHookInstalled = false, hookNamecall = nil, getNamecall = nil,
+    lastMobileShot = 0,
+    spectating = false, spectateTarget = nil, spectateDefaultSubject = nil,
+    lastCollectTime = 0,
+    lastCamUpdate = 0,
+    autoKillAll = false, killAllTask = nil,
+    killAuraConn = nil,
+    ultraOptActive = false,
+    savedLighting = nil,
+    savedLightingEffects = nil,
+    savedFarmStates = nil,
+    farmTargetCoin = nil,
+    farmTouchedCoins = {},
+    farmBlacklist = {},
+    farmWalkBV = nil,
+    farmLastCollectAt = 0,
+    farmStartedAt = 0,
+    farmLastFallbackAt = 0,
+    farmStuckPos = nil,
+    farmStuckAt = 0,
+    farmUnstickAttempts = 0,
+    farmLastCollectSpeedAt = 0,
+    farmTargetStartedAt = 0,
+    lastGyroUpdate = 0,
+    lastKnifeDodge = 0,
+    fadeReceivedAt = 0,
+    roundStartedAt = 0,
+    rerolling = false,
+    farmPausedUntilNextRound = false,
+    farmDeathConn = nil,
+}
+
+local UI = {}
+
+function F.getHRP()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+function F.getHumanoid()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+function F.markRoundStarted()
+    if S.roundStartedAt == 0 or (tick() - S.roundStartedAt) > 15 then
+        S.roundStartedAt = tick()
+    end
+end
+
+function F.isCoinValid(coin)
+    if not coin or not coin.Parent then return false end
+    if coin:GetAttribute("Collected") then return false end
+    return coin:FindFirstChildWhichIsA("TouchTransmitter") ~= nil
+end
+
+function F.isCoinBlacklisted(coin)
+    local t = S.farmBlacklist[coin]
+    if not t then return false end
+    if tick() - t > CFG.FARM_BLACKLIST_TIME then
+        S.farmBlacklist[coin] = nil
+        return false
+    end
+    return true
+end
+
+function F.blacklistCoin(coin)
+    if coin then S.farmBlacklist[coin] = tick() end
+end
+
+function F.tryDodgeKnife(p1, p2)
+    if not MiscSettings.KnifeDodge then return end
+    if typeof(p1) ~= "Vector3" or typeof(p2) ~= "Vector3" then return end
+
+    local now = tick()
+    if now - S.lastKnifeDodge < CFG.KNIFE_DODGE_COOLDOWN then return end
+
+    local myHRP = F.getHRP()
+    if not myHRP then return end
+    local myPos = myHRP.Position
+
+    if (p1 - myPos).Magnitude < 8 then return end
+
+    local dir = p2 - p1
+    local len = dir.Magnitude
+    if len < 5 then return end
+    local unit = dir.Unit
+
+    local toMe = myPos - p1
+    local proj = toMe:Dot(unit)
+    if proj < -10 or proj > len + 30 then return end
+
+    local closest = p1 + unit * math.clamp(proj, 0, len)
+    if (myPos - closest).Magnitude > CFG.KNIFE_DODGE_MIN_DIST then return end
+    if math.abs(closest.Y - myPos.Y) > 10 then return end
+
+    local perp = unit:Cross(Vector3.yAxis)
+    if perp.Magnitude < 0.1 then perp = unit:Cross(Vector3.xAxis) end
+    perp = Vector3.new(perp.X, 0, perp.Z)
+    if perp.Magnitude < 0.1 then return end
+    perp = perp.Unit
+
+    local sideSign = 1
+    if (myPos - closest):Dot(perp) < 0 then sideSign = -1 end
+
+    local dodgePos = Vector3.new(
+        myPos.X + perp.X * sideSign * CFG.KNIFE_DODGE_OFFSET,
+        myPos.Y + 3,
+        myPos.Z + perp.Z * sideSign * CFG.KNIFE_DODGE_OFFSET
+    )
+
+    myHRP.CFrame = CFrame.new(dodgePos)
+    myHRP.Velocity = Vector3.zero
+    myHRP.RotVelocity = Vector3.zero
+
+    S.lastKnifeDodge = now
+
+    if S.coinCollecting then
+        if S.farmWalkBV then S.farmWalkBV.Velocity = Vector3.zero end
+        S.farmTargetCoin = nil
+        S.farmStuckPos = nil
+        S.farmStuckAt = 0
+    end
+
+    F.notify("Knife dodged", 1)
+end
+
+function F.setupKnifeDodgeHook()
+    pcall(function()
+        local cs = ReplicatedStorage:FindFirstChild("ClientServices")
+        local ws = cs and cs:FindFirstChild("WeaponService")
+        local gunFired = ws and ws:FindFirstChild("GunFired")
+        if gunFired and (gunFired:IsA("RemoteEvent") or gunFired:IsA("BindableEvent")) then
+            F.trackConn("knife_dodge", gunFired.OnClientEvent:Connect(function(a, b, c, d)
+                local p1, p2 = b, c
+                if typeof(a) == "Vector3" and typeof(b) == "Vector3" then
+                    p1, p2 = a, b
+                end
+                if typeof(p1) == "Vector3" and typeof(p2) == "Vector3" then
+                    task.spawn(F.tryDodgeKnife, p1, p2)
+                end
+            end))
+        end
+    end)
+
+    F.trackConn("knife_dodge_ws", workspace.ChildAdded:Connect(function(obj)
+        if not MiscSettings.KnifeDodge then return end
+        local n = (obj.Name or ""):lower()
+        local isThrow = n:find("throw", 1, true) or n:find("knife", 1, true) or n:find("projectile", 1, true)
+        if not isThrow then return end
+
+        task.spawn(function()
+            local start = tick()
+            local lastPos = nil
+            while tick() - start < 2.5 and obj and obj.Parent do
+                local pos = nil
+                if obj:IsA("BasePart") then
+                    pos = obj.Position
+                elseif obj:IsA("Model") and obj.PrimaryPart then
+                    pos = obj.PrimaryPart.Position
+                elseif obj:IsA("Attachment") then
+                    pos = obj.WorldPosition
+                else
+                    local p = obj:FindFirstChildWhichIsA("BasePart", true)
+                    if p then pos = p.Position end
+                end
+                if pos then
+                    if lastPos and (pos - lastPos).Magnitude > 0.5 then
+                        F.tryDodgeKnife(lastPos, pos)
+                    end
+                    lastPos = pos
+                end
+                task.wait(0.03)
+            end
+        end)
+    end))
+
+    pcall(function()
+        local CS = game:GetService("CollectionService")
+        for _, tag in ipairs({ "ThrowingKnife", "ThrownKnife", "KnifeProjectile" }) do
+            F.trackConn("knife_dodge_tag_" .. tag, CS:GetInstanceAddedSignal(tag):Connect(function(obj)
+                if not MiscSettings.KnifeDodge then return end
+                task.spawn(function()
+                    local start = tick()
+                    local lastPos = nil
+                    while tick() - start < 2.5 and obj and obj.Parent do
+                        local p = obj:IsA("BasePart") and obj
+                            or obj:FindFirstChildWhichIsA("BasePart", true)
+                        if p then
+                            if lastPos then F.tryDodgeKnife(lastPos, p.Position) end
+                            lastPos = p.Position
+                        end
+                        task.wait(0.03)
+                    end
+                end)
+            end))
+        end
+    end)
+end
+
+function F.isGunTool(t)
+    if not t or not t:IsA("Tool") then return false end
+    if t:FindFirstChild("Shoot") then return true end
+    if t:FindFirstChild("Shoot", true) then return true end
+    local name = t.Name:lower()
+    return name:find("gun", 1, true) ~= nil
+        or name:find("pistol", 1, true) ~= nil
+        or name:find("revolver", 1, true) ~= nil
+        or name:find("sheriff", 1, true) ~= nil
+end
+
+function F.findGunEquipped()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    for _, t in ipairs(char:GetChildren()) do
+        if t:IsA("Tool") and F.isGunTool(t) then
+            return t
+        end
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        local eq = hum:FindFirstChildWhichIsA("Tool")
+        if eq and F.isGunTool(eq) then
+            return eq
+        end
+    end
+    return nil
+end
+
+function F.findGunInBackpack()
+    local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+    if not bp then return nil end
+    for _, t in ipairs(bp:GetChildren()) do
+        if t:IsA("Tool") and F.isGunTool(t) then
+            return t
+        end
+    end
+    return nil
+end
+
+function F.waitForGunAttachment(timeout)
+    local deadline = tick() + (timeout or 1.2)
+    while tick() < deadline do
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local att = hrp and hrp:FindFirstChild("GunRaycastAttachment")
+        if att and att:IsA("Attachment") then
+            return att
+        end
+        task.wait(0.05)
+    end
+    return nil
+end
+
+function F.ensureGunReady(fast)
+    local char = LocalPlayer.Character
+    if not char then return nil, "no character" end
+
+    local equipped = F.findGunEquipped()
+    if equipped and equipped.Parent == char then
+        if not fast then
+            F.waitForGunAttachment(0.35)
+        end
+        return equipped, "already in rig"
+    end
+
+    local inBag = F.findGunInBackpack()
+    if not inBag then
+        return nil, "no gun in rig or backpack"
+    end
+
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return nil, "no humanoid" end
+
+    pcall(function()
+        if inBag.Parent ~= char then
+            inBag.Parent = char
+        end
+    end)
+    pcall(function() hum:EquipTool(inBag) end)
+
+    if fast then
+        local eq = F.findGunEquipped()
+        if eq and eq.Parent == char then
+            return eq, "equipped fast"
+        end
+        task.wait(0.08)
+        eq = F.findGunEquipped()
+        if eq and eq.Parent == char then
+            return eq, "equipped fast"
+        end
+        return nil, "equip timeout"
+    end
+
+    local deadline = tick() + 1.2
+    while tick() < deadline do
+        local eq = F.findGunEquipped()
+        if eq and eq.Parent == char then
+            F.waitForGunAttachment(0.5)
+            return eq, "equipped from backpack"
+        end
+        task.wait(0.05)
+    end
+    return nil, "equip timeout"
+end
+
+local UNC = {
+    hookmetamethod = type(hookmetamethod) == "function",
+    getnamecallmethod = type(getnamecallmethod) == "function",
+    getconnections = type(getconnections) == "function",
+    hookfunction = type(hookfunction) == "function",
+    firetouchinterest = type(firetouchinterest) == "function",
+}
+
+function F.isGunRelatedRemote(remote)
+    if not remote then return false end
+    if not (remote:IsA("RemoteEvent") or remote:IsA("RemoteFunction") or remote:IsA("BindableEvent")) then
+        return false
+    end
+    local parent = remote.Parent
+    if not parent then return false end
+    if parent:IsA("Tool") and F.isGunTool(parent) then return true end
+    if parent.Parent and parent.Parent:IsA("Tool") and F.isGunTool(parent.Parent) then return true end
+    return false
+end
+
+function F.isGunShootRemote(remote)
+    if not remote then return false end
+    if not (remote:IsA("RemoteEvent") or remote:IsA("RemoteFunction") or remote:IsA("BindableEvent")) then
+        return false
+    end
+    local n = remote.Name:lower()
+    if n:find("shoot", 1, true) or n:find("fire", 1, true) then return true end
+    return F.isGunRelatedRemote(remote)
+end
+
+function F.collectShootChannels(gun)
+    local channels = {}
+    if not gun then return channels end
+    local function push(obj, kind)
+        if obj then table.insert(channels, { obj = obj, kind = kind }) end
+    end
+    for _, child in ipairs(gun:GetChildren()) do
+        local n = child.Name:lower()
+        if n == "shoot" or n == "fire" or n == "gunshoot" then
+            if child:IsA("RemoteEvent") then push(child, "RemoteEvent")
+            elseif child:IsA("BindableEvent") then push(child, "BindableEvent")
+            elseif child:IsA("RemoteFunction") then push(child, "RemoteFunction") end
+        end
+    end
+    for _, desc in ipairs(gun:GetDescendants()) do
+        if desc ~= gun then
+            local n = desc.Name:lower()
+            local parentName = desc.Parent and desc.Parent.Name:lower() or ""
+            if n:find("shoot", 1, true) or (n == "fire" and parentName:find("event")) then
+                if desc:IsA("RemoteEvent") then push(desc, "RemoteEvent")
+                elseif desc:IsA("BindableEvent") then push(desc, "BindableEvent")
+                elseif desc:IsA("RemoteFunction") then push(desc, "RemoteFunction") end
+            end
+        end
+    end
+    local seen, unique = {}, {}
+    for _, ch in ipairs(channels) do
+        if not seen[ch.obj] then
+            seen[ch.obj] = true
+            unique[#unique + 1] = ch
+        end
+    end
+    return unique
+end
+
+function F.getGunRaycastOriginCF()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    local att = hrp:FindFirstChild("GunRaycastAttachment")
+    if att and att:IsA("Attachment") then
+        return att.WorldCFrame
+    end
+    local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
+    if hand then return hand.CFrame end
+    return hrp.CFrame
+end
+
+S.forceAimCF = nil
+S.forceAimUntil = 0
+S.weaponServiceHooked = false
+S.weaponServiceMod = nil
+
+function F.setForceAim(targetCF, duration)
+    if typeof(targetCF) == "Vector3" then
+        targetCF = CFrame.new(targetCF)
+    end
+    if typeof(targetCF) ~= "CFrame" then return end
+    S.forceAimCF = targetCF
+    S.forceAimUntil = tick() + (duration or 0.2)
+end
+
+function F.getForceAim()
+    if S.forceAimCF and tick() <= S.forceAimUntil then
+        return S.forceAimCF
+    end
+    return nil
+end
+
+function F.setupWeaponServiceAimHook()
+    if S.weaponServiceHooked then return true end
+    local ok, mod = pcall(function()
+        local cs = ReplicatedStorage:WaitForChild("ClientServices", 3)
+        if not cs then return nil end
+        local ws = cs:FindFirstChild("WeaponService")
+        if not ws then return nil end
+        return require(ws)
+    end)
+    if not ok or type(mod) ~= "table" then
+        return false
+    end
+    S.weaponServiceMod = mod
+
+    local function wrapAimMethod(methodName)
+        local original = mod[methodName]
+        if type(original) ~= "function" then return end
+
+        local hooked = false
+        if type(hookfunction) == "function" then
+            local okHook = pcall(function()
+                local old
+                old = hookfunction(original, function(self, ...)
+                    local forced = F.getForceAim()
+                    if forced then
+                        return forced
+                    end
+                    return old(self, ...)
+                end)
+                hooked = true
+            end)
+            if not okHook then hooked = false end
+        end
+
+        if not hooked then
+            mod[methodName] = function(self, ...)
+                local forced = F.getForceAim()
+                if forced then
+                    return forced
+                end
+                return original(self, ...)
+            end
+        end
+    end
+
+    wrapAimMethod("GetMouseTargetCFrame")
+    S.weaponServiceHooked = true
+    return true
+end
+
+task.spawn(function()
+    for _ = 1, 10 do
+        if F.setupWeaponServiceAimHook() then break end
+        task.wait(0.5)
+    end
+end)
+
+function F.fireGunChannels(gun, originCF, targetCF)
+    if not gun or not targetCF then return false, "bad args" end
+
+    local target = targetCF
+    if typeof(target) == "Vector3" then
+        target = CFrame.new(target)
+    elseif typeof(target) ~= "CFrame" then
+        return false, "bad target"
+    end
+
+    F.setupWeaponServiceAimHook()
+    F.setForceAim(target, 0.4)
+
+    local origin = originCF
+    if typeof(origin) ~= "CFrame" then
+        origin = F.getGunRaycastOriginCF()
+    end
+    if typeof(origin) ~= "CFrame" then
+        local hrp = F.getHRP()
+        origin = hrp and hrp.CFrame or CFrame.new()
+    end
+
+    local shoot = gun:FindFirstChild("Shoot") or gun:FindFirstChild("Shoot", true)
+    if not isMobile then
+        pcall(function() gun:Activate() end)
+    end
+
+    if shoot then
+        if shoot:IsA("RemoteEvent") then
+            local ok = pcall(function() shoot:FireServer(origin, target) end)
+            if ok then return true, "FireServer" end
+        elseif shoot:IsA("BindableEvent") then
+            local ok = pcall(function() shoot:Fire(origin, target) end)
+            if ok then return true, "Bindable" end
+        end
+    end
+
+    pcall(function() gun:Activate() end)
+    return true, "forceAim+activate"
+end
+
+function F.spectatePlayer(plr)
+    if not plr or not plr.Character then return end
+    local theirHum = plr.Character:FindFirstChildOfClass("Humanoid")
+    if not theirHum then return end
+    if not S.spectating then
+        local cam = workspace.CurrentCamera
+        S.spectateDefaultSubject = cam and cam.CameraSubject or nil
+    end
+    local cam = workspace.CurrentCamera
+    if cam then
+        cam.CameraSubject = theirHum
+        cam.CameraType = Enum.CameraType.Custom
+    end
+    S.spectating = true
+    S.spectateTarget = plr
+end
+
+function F.stopSpectating()
+    local cam = workspace.CurrentCamera
+    if cam then
+        local myHum = F.getHumanoid()
+        if myHum then
+            cam.CameraSubject = myHum
+        elseif S.spectateDefaultSubject then
+            cam.CameraSubject = S.spectateDefaultSubject
+        else
+            cam.CameraSubject = nil
+        end
+        cam.CameraType = Enum.CameraType.Custom
+    end
+    S.spectating = false
+    S.spectateTarget = nil
+    S.spectateDefaultSubject = nil
+end
+
+local GunShootBindable = nil
+local GunShootLastArgs = nil
+local GunShootHandlerHooked = false
+
+function F.hookGunShootEvent(bindable)
+    if not bindable or not bindable:IsA("BindableEvent") then return end
+    if GunShootHandlerHooked and GunShootBindable == bindable then return end
+    if type(getconnections) ~= "function" or type(hookfunction) ~= "function" then return end
+
+    GunShootBindable = bindable
+    getgenv().HH_GunShootBindable = bindable
+    GunShootHandlerHooked = false
+
+    for _, conn in ipairs(getconnections(bindable.Event)) do
+        if conn.Function then
+            local old
+            old = hookfunction(conn.Function, function(...)
+                local args = table.pack(...)
+                GunShootLastArgs = args
+
+                if MiscSettings.SilentAim then
+                    local murderer = F.getMurdererCached()
+                    if F.isTargetSafe(murderer) then
+                        local targetPart = F.getMM2TargetPart(murderer.Character)
+                        if targetPart then
+                            local newTargetCF = F.predictAim(targetPart)
+                            if newTargetCF then
+                                for i = 2, math.min(5, args.n) do
+                                    if typeof(args[i]) == "CFrame" then
+                                        args[i] = newTargetCF
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+
+                return old(table.unpack(args, 1, args.n))
+            end)
+            GunShootHandlerHooked = true
+            break
+        end
+    end
+end
+
+function F.scanForGunShoot()
+    local char = LocalPlayer.Character
+    if not char then return end
+    for _, tool in ipairs(char:GetChildren()) do
+        if tool:IsA("Tool") and F.isGunTool(tool) then
+            local ev = tool:FindFirstChild("Shoot")
+            if ev and ev:IsA("BindableEvent") then
+                F.hookGunShootEvent(ev)
+                return
+            end
+        end
+    end
+end
+
+F.trackThread(task.spawn(function()
+    while true do
+        task.wait(0.4)
+        F.scanForGunShoot()
+    end
+end))
+
+function F.findGunDrop()
+    for _, obj in ipairs(workspace:GetChildren()) do
+        if obj:IsA("BasePart") and obj.Name:lower():find("gundrop") then return obj end
+        if obj:IsA("Model") then
+            local found = obj:FindFirstChild("GunDrop", true)
+            if found and found:IsA("BasePart") then return found end
+        end
+    end
+    local gd = workspace:FindFirstChild("GunDrop", true)
+    if gd and gd:IsA("BasePart") then return gd end
+    return nil
+end
+
+function F.hasTool(parent, toolName)
+    if not parent then return false end
+    for _, child in ipairs(parent:GetChildren()) do
+        if child:IsA("Tool") then
+            local name = child.Name:lower()
+            if name == toolName:lower() or name:find(toolName:lower(), 1, true) then return true end
+        end
+    end
+    return false
+end
+
+function F.getRoleFromCache(plr)
+    local info = S.roleCache[plr.Name]
+    if info and info.Role then return info.Role end
+    return nil
+end
+
+function F.isLocalSheriffOrHero()
+    local cached = F.getRoleFromCache(LocalPlayer)
+    if cached == "Sheriff" or cached == "Hero" then return true end
+    if F.findGunEquipped() or F.findGunInBackpack() then return true end
+    return false
+end
+
+function F.isKnifeTool(t)
+    if not t or not t:IsA("Tool") then return false end
+    local n = t.Name:lower()
+    if n:find("knife", 1, true) or n:find("blade", 1, true) or n:find("dagger", 1, true) then
+        return true
+    end
+    if t:FindFirstChild("Events") or t:FindFirstChild("KnifeStabbed", true) then
+        return true
+    end
+    return false
+end
+
+function F.playerHasKnife(plr)
+    if not plr then return false end
+    local char = plr.Character
+    local bp = plr:FindFirstChildOfClass("Backpack")
+    if char then
+        for _, c in ipairs(char:GetChildren()) do
+            if F.isKnifeTool(c) then return true end
+        end
+    end
+    if bp then
+        for _, c in ipairs(bp:GetChildren()) do
+            if F.isKnifeTool(c) then return true end
+        end
+    end
+    return false
+end
+
+function F.isPlrMurderer(plr)
+    if not plr then return false end
+    if plr == LocalPlayer then return false end
+    if not plr.Parent then return false end
+    local cached = F.getRoleFromCache(plr)
+    if cached == "Murderer" then return true end
+    return F.playerHasKnife(plr)
+end
+
+function F.isTargetSafe(plr)
+    if not plr then return false end
+    if plr == LocalPlayer then return false end
+    if not plr.Character then return false end
+    local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    if not F.isPlrMurderer(plr) then return false end
+    return true
+end
+
+function F.getMM2Role(plr)
+    if plr == LocalPlayer then return "Innocent" end
+    local cached = F.getRoleFromCache(plr)
+    if cached then
+        if cached == "Hero" then return "Hero" end
+        if cached == "Sheriff" then return "Sheriff" end
+        if cached == "Murderer" then return "Murderer" end
+    end
+    local char = plr.Character
+    local bp = plr:FindFirstChildOfClass("Backpack")
+    if F.hasTool(char, "Knife") or F.hasTool(bp, "Knife") then return "Murderer" end
+    if F.hasTool(char, "Gun") or F.hasTool(bp, "Gun") then
+        local sheriffAlive = false
+        for _, info in pairs(S.roleCache) do
+            if info.Role == "Sheriff" then
+                if not info.Dead then sheriffAlive = true end
+                break
+            end
+        end
+        if sheriffAlive then return "Sheriff" end
+        return "Hero"
+    end
+    return "Innocent"
+end
+
+function F.getMurderer()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and F.getRoleFromCache(plr) == "Murderer" then
+            return plr
+        end
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and F.playerHasKnife(plr) then
+            return plr
+        end
+    end
+    return nil
+end
+
+function F.getMurdererCached()
+    local now = tick()
+    local cached = MurdererCache.plr
+    if cached and cached.Parent and cached.Character and (now - MurdererCache.time) < CFG.MURDERER_TTL then
+        return cached
+    end
+    local fresh = F.getMurderer()
+    MurdererCache.plr = fresh
+    MurdererCache.time = now
+    return fresh
+end
+
+function F.getSheriff()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            if F.getRoleFromCache(plr) == "Sheriff" then return plr end
+        end
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            if F.getRoleFromCache(plr) == "Hero" then return plr end
+        end
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local char = plr.Character
+            local bp = plr:FindFirstChild("Backpack")
+            if (char and char:FindFirstChild("Gun")) or (bp and bp:FindFirstChild("Gun")) then
+                return plr
+            end
+        end
+    end
+    return nil
+end
+
+function F.getHero()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            if F.getRoleFromCache(plr) == "Hero" then return plr end
+        end
+    end
+    return nil
+end
+
+function F.isLocalMurderer()
+    local cached = F.getRoleFromCache(LocalPlayer)
+    if cached == "Murderer" then return true end
+    local char = LocalPlayer.Character
+    local bp = LocalPlayer:FindFirstChild("Backpack")
+    if (char and char:FindFirstChild("Knife")) or (bp and bp:FindFirstChild("Knife")) then return true end
+    return false
+end
+
+function F.getMM2TargetPart(character)
+    if not character then return nil end
+    local mode = AimbotSettings.MM2Target
+    if mode == "Head" then
+        return character:FindFirstChild("Head")
+    elseif mode == "Torso" then
+        return character:FindFirstChild("UpperTorso")
+            or character:FindFirstChild("Torso")
+            or character:FindFirstChild("HumanoidRootPart")
+    else
+        return character:FindFirstChild("HumanoidRootPart")
+    end
+end
+
+function F.predictAim(targetPart)
+    if not targetPart then return nil end
+    local ok, ping = pcall(function() return LocalPlayer:GetNetworkPing() end)
+    if not ok or not ping or ping <= 0 then ping = 0.05 end
+    local vel = targetPart.AssemblyLinearVelocity
+    return CFrame.new(targetPart.Position + vel * (ping * 1.15))
+end
+
+function F.getPredictedPosition(plr, shootOffset)
+    if not plr or not plr.Character then return nil end
+    local torso = plr.Character:FindFirstChild("UpperTorso") or plr.Character:FindFirstChild("HumanoidRootPart")
+    local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+    if not torso or not hum then return nil end
+    local offset = shootOffset or CFG.YARHM_SHOOT_OFFSET
+    local vel = torso.AssemblyLinearVelocity
+    local moveDir = hum.MoveDirection
+    return torso.Position
+        + ((vel * Vector3.new(0.75, 0.5, 0.75)) * (offset / 15))
+        + moveDir * offset
+end
+
+function F.getCharacterFromPart(part)
+    if not part then return nil end
+    local current = part
+    while current and current ~= workspace do
+        if current:IsA("Model") then
+            local plr = Players:GetPlayerFromCharacter(current)
+            if plr then return plr end
+        end
+        current = current.Parent
+    end
+    return nil
+end
+
+function F.classifyPathHit(originPos, targetPos, targetChar)
+    local dir = targetPos - originPos
+    local dist = dir.Magnitude
+    if dist < 0.5 then return "clear", nil end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = { workspace.CurrentCamera }
+    if LocalPlayer.Character then table.insert(ignore, LocalPlayer.Character) end
+    params.FilterDescendantsInstances = ignore
+    params.IgnoreWater = true
+    local result = workspace:Raycast(originPos, dir.Unit * (dist + 1), params)
+    if not result then return "clear", nil end
+    if targetChar and (result.Instance:IsDescendantOf(targetChar) or result.Instance == targetChar) then
+        return "target", nil
+    end
+    local hitPlr = F.getCharacterFromPart(result.Instance)
+    if hitPlr and hitPlr ~= LocalPlayer then
+        local role = F.getMM2Role(hitPlr)
+        if role ~= "Murderer" then return "innocent", hitPlr end
+        return "clear", nil
+    end
+    return "wall", nil
+end
+
+function F.applyGracePeriod(plr, isCurrentlyVisible)
+    if not plr then return isCurrentlyVisible end
+    local now = tick()
+    local tv = TargetVisibility[plr]
+    if not tv then
+        tv = { wasHidden = false, visibleSince = nil }
+        TargetVisibility[plr] = tv
+    end
+    if isCurrentlyVisible then
+        if tv.wasHidden then
+            if not tv.visibleSince then tv.visibleSince = now end
+            if (now - tv.visibleSince) >= CFG.WALL_GRACE_TIME then
+                tv.wasHidden = false
+                tv.visibleSince = nil
+                return true
+            end
+            return false
+        end
+        return true
+    else
+        tv.wasHidden = true
+        tv.visibleSince = nil
+        return false
+    end
+end
+
+function F.isVisibleForShot(originPos, targetPos, targetChar, targetPlr)
+    local hitType = F.classifyPathHit(originPos, targetPos, targetChar)
+    if hitType == "innocent" then
+        if targetPlr then
+            local tv = TargetVisibility[targetPlr]
+            if tv then
+                tv.wasHidden = true
+                tv.visibleSince = nil
+            end
+        end
+        return false
+    end
+    if not AimbotSettings.WallCheck then return true end
+    if hitType == "wall" then return F.applyGracePeriod(targetPlr, false) end
+    return F.applyGracePeriod(targetPlr, true)
+end
+
+function F.isVisible(originPos, targetPos, targetChar)
+    local dir = targetPos - originPos
+    local dist = dir.Magnitude
+    if dist < 0.5 then return true end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = { workspace.CurrentCamera }
+    if LocalPlayer.Character then table.insert(ignore, LocalPlayer.Character) end
+    params.FilterDescendantsInstances = ignore
+    params.IgnoreWater = true
+    local result = workspace:Raycast(originPos, dir.Unit * (dist + 1), params)
+    if not result then return true end
+    if targetChar and (result.Instance:IsDescendantOf(targetChar) or result.Instance == targetChar) then
+        return true
+    end
+    return false
+end
+
+function F.buildBeamPath(fromPos, toPos, targetChar)
+    local waypoints = { fromPos }
+    local current = fromPos
+    local iterations = 0
+    while iterations < 14 do
+        iterations = iterations + 1
+        local diff = toPos - current
+        local dist = diff.Magnitude
+        if dist < 1 then break end
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local ignore = { workspace.CurrentCamera }
+        if LocalPlayer.Character then table.insert(ignore, LocalPlayer.Character) end
+        params.FilterDescendantsInstances = ignore
+        params.IgnoreWater = true
+        local result = workspace:Raycast(current, diff, params)
+        if not result then
+            table.insert(waypoints, toPos)
+            break
+        end
+        if targetChar and (result.Instance:IsDescendantOf(targetChar) or result.Instance == targetChar) then
+            table.insert(waypoints, toPos)
+            break
+        end
+        local hitPlr = F.getCharacterFromPart(result.Instance)
+        if hitPlr and hitPlr ~= LocalPlayer then
+            local role = F.getMM2Role(hitPlr)
+            if role == "Murderer" then
+                table.insert(waypoints, toPos)
+                break
+            end
+        end
+        local hitPos = result.Position
+        local normal = result.Normal
+        local travel = hitPos - current
+        local travelMag = travel.Magnitude
+        if travelMag < 0.1 then
+            table.insert(waypoints, toPos)
+            break
+        end
+        local perp = normal:Cross(Vector3.yAxis)
+        if perp.Magnitude < 0.01 then perp = normal:Cross(Vector3.xAxis) end
+        perp = perp.Unit
+        local offset = 3
+        local sideA = hitPos + perp * offset
+        local sideB = hitPos - perp * offset
+        local distA = (sideA - toPos).Magnitude
+        local distB = (sideB - toPos).Magnitude
+        local chosen
+        if distA < distB then
+            chosen = sideA + travel.Unit * 0.5
+        else
+            chosen = sideB + travel.Unit * 0.5
+        end
+        local newPoint = chosen
+        if (newPoint - current).Magnitude < 0.5 then
+            newPoint = current + travel.Unit * 1
+        end
+        table.insert(waypoints, newPoint)
+        current = newPoint
+    end
+    if (waypoints[#waypoints] - toPos).Magnitude > 1 then
+        table.insert(waypoints, toPos)
+    end
+    return waypoints
+end
+
+function F.getGunRaycastOrigin()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    local att = hrp:FindFirstChild("GunRaycastAttachment") or F.waitForGunAttachment(0.5)
+    if att and att:IsA("Attachment") then
+        return att.WorldCFrame
+    end
+    local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
+    if hand then return hand.CFrame end
+    return hrp.CFrame
+end
+
+function F.getWallbangOrigin(targetChar, targetPart)
+    local aimPart = targetPart
+        or (targetChar and (targetChar:FindFirstChild("Head")
+            or targetChar:FindFirstChild("HumanoidRootPart")))
+    if not aimPart then return nil end
+    local pos = aimPart.Position
+    local myHRP = F.getHRP()
+    local from = myHRP and myHRP.Position or pos
+    local dir = (pos - from)
+    if dir.Magnitude < 0.1 then
+        dir = Vector3.new(0, 0, -1)
+    else
+        dir = dir.Unit
+    end
+    return CFrame.new(pos - dir * 0.85 + Vector3.new(0, 0.2, 0), pos)
+end
+
+function F.getCloseKillOrigin(targetChar, targetPart)
+    local aimPart = targetPart
+        or (targetChar and (targetChar:FindFirstChild("Head")
+            or targetChar:FindFirstChild("HumanoidRootPart")))
+    if not aimPart then return nil end
+    local pos = aimPart.Position
+    local myHRP = F.getHRP()
+    local from = myHRP and myHRP.Position or (workspace.CurrentCamera and workspace.CurrentCamera.CFrame.Position) or pos
+    local dir = pos - from
+    if dir.Magnitude < 0.1 then
+        dir = Vector3.new(0, 0, -1)
+    else
+        dir = dir.Unit
+    end
+    local originPos = pos - dir * 2.4 + Vector3.new(0, 0.25, 0)
+    if F.classifyPathHit(originPos, pos, targetChar) == "innocent" then
+        return nil
+    end
+    return CFrame.new(originPos)
+end
+
+function F.pathBlockedTo(targetChar, targetPart)
+    local origin = F.getGunRaycastOrigin()
+    if not origin or not targetPart then return false end
+    local hitType = F.classifyPathHit(origin.Position, targetPart.Position, targetChar)
+    return hitType == "wall" or hitType == "innocent"
+end
+
+function F.fireGunShootRemote(gun, originCF, targetCF)
+    if not gun or not originCF or not targetCF then return false, "bad args" end
+    return F.fireGunChannels(gun, originCF, targetCF)
+end
+
+function F.buildTargetCF(targetPlr, targetPart)
+    if targetPart then
+        local pred = F.predictAim(targetPart)
+        if pred then return pred end
+        return CFrame.new(targetPart.Position)
+    end
+    local pos = F.getPredictedPosition(targetPlr, CFG.YARHM_SHOOT_OFFSET)
+    if pos then return CFrame.new(pos) end
+    local hrp = targetPlr.Character and targetPlr.Character:FindFirstChild("HumanoidRootPart")
+    if hrp then return CFrame.new(hrp.Position) end
+    return nil
+end
+
+function F.prepareGun()
+    local char = LocalPlayer.Character
+    if not char then return nil, "no character" end
+    local gun, how = F.ensureGunReady()
+    if not gun then return nil, "gun: " .. tostring(how) end
+    if gun.Parent ~= char then
+        pcall(function() gun.Parent = char end)
+        task.wait(0.08)
+        if gun.Parent ~= char then return nil, "gun not in rig" end
+    end
+    return gun, how
+end
+
+function F.happyhubShoot(originCF, targetCF, gun)
+    local char = LocalPlayer.Character
+    if not char then return false end
+    gun = gun or F.findGunEquipped() or F.ensureGunReady(true)
+    if not gun or gun.Parent ~= char then return false end
+    if not targetCF then return false end
+
+    local origin = originCF
+    if typeof(origin) ~= "CFrame" then
+        origin = F.getGunRaycastOriginCF()
+    end
+    local ok = F.fireGunChannels(gun, origin, targetCF)
+    return ok and true or false
+end
+
+function F.happyhubFireAtFast(targetPlr, targetPart)
+    if not targetPlr or not targetPlr.Character then return false end
+    local char = LocalPlayer.Character
+    if not char then return false end
+
+    local gun = F.findGunEquipped()
+    if not gun then
+        gun = F.ensureGunReady(true)
+    end
+    if not gun or gun.Parent ~= char then return false end
+
+    local originCF = F.getGunRaycastOriginCF()
+    if not originCF then return false end
+
+    local targetCF
+    if targetPart then
+        targetCF = F.predictAim(targetPart) or CFrame.new(targetPart.Position)
+    else
+        local hrp = targetPlr.Character:FindFirstChild("HumanoidRootPart")
+        if not hrp then return false end
+        targetCF = CFrame.new(hrp.Position)
+    end
+    return F.happyhubShoot(originCF, targetCF, gun)
+end
+
+function F.happyhubFireAt(targetPlr, targetPart)
+    if not targetPlr or not targetPlr.Character then return false end
+    local char = LocalPlayer.Character
+    if not char then return false end
+
+    local gun = F.findGunEquipped()
+    if gun and gun.Parent == char then
+        return F.happyhubFireAtFast(targetPlr, targetPart)
+    end
+
+    gun = F.ensureGunReady(true)
+    if not gun or gun.Parent ~= char then return false end
+    F.waitForGunAttachment(0.25)
+
+    return F.happyhubFireAtFast(targetPlr, targetPart)
+end
+
+function F.happyhubInstakill(targetPlr, allowDuringFarm)
+    if not allowDuringFarm and F.shouldWaitForCoins() then return false end
+    if not targetPlr or not targetPlr.Character then return false end
+    local char = LocalPlayer.Character
+    if not char then return false end
+    local gun = F.findGunEquipped() or F.ensureGunReady(true)
+    if not gun or gun.Parent ~= char then return false end
+
+    local targetPart = F.getMM2TargetPart(targetPlr.Character)
+        or targetPlr.Character:FindFirstChild("Head")
+        or targetPlr.Character:FindFirstChild("HumanoidRootPart")
+    if not targetPart then return false end
+
+    local targetCF = F.predictAim(targetPart) or CFrame.new(targetPart.Position)
+    local pos = targetPart.Position
+
+    F.setupWeaponServiceAimHook()
+    F.setForceAim(targetCF, 0.45)
+
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local att = hrp and hrp:FindFirstChild("GunRaycastAttachment")
+    local oldAttCF = nil
+    if att and att:IsA("Attachment") then
+        oldAttCF = att.CFrame
+        local myPos = hrp.Position
+        local dir = (pos - myPos)
+        if dir.Magnitude < 0.1 then dir = Vector3.new(0, 0, -1) else dir = dir.Unit end
+        local worldOrigin = pos - dir * 0.9 + Vector3.new(0, 0.15, 0)
+        pcall(function()
+    
